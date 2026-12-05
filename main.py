@@ -529,8 +529,8 @@ def main(argv):
     if len(argv) >= 3:
         run_file(argv[1], argv[2])
         return
-    in_dir = "/input"
-    out_dir = "/output"
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(out_dir, exist_ok=True)
     names = []
     if os.path.isdir(in_dir):
