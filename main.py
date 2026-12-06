@@ -66,6 +66,9 @@ def _load_gbms():
 
 
 GBMS = _load_gbms()
+
+
+
 LDA_MU = [1.005452, 1.119379, -0.001004, 0.14172]
 LDA_SD = [0.135549, 0.187867, 0.018201, 0.094394]
 LDA_MEANS = [
@@ -434,31 +437,40 @@ def gbm_raw(model, x):
     return total
 
 
-def gbm_raw_all(model, X):
-    # Batched walk: every row advances one node per step. Each row's total
-    # accumulates lr * leaf in the same tree order as gbm_raw, so results
-    # are float-identical.
+def gbm_raw_all(model, Xc, m):
+    # Column-major partition evaluation: each tree recursively splits
+    # row indices by node thresholds. Every row's total accumulates
+    # lr * leaf in the same tree order as gbm_raw, so results are
+    # float-identical.
     base, lr, sigma, trees = model
-    totals = [base] * len(X)
-    if not X:
+    totals = [base] * m
+    if m == 0:
         return totals
-    m = len(X)
     for feats_, thrs, rights in trees:
-        nodes = [0] * m
-        for _ in range(64):
-            if all(feats_[nd] < 0 for nd in nodes):
-                break
-            nodes = [(nd + 1 if x[feats_[nd]] <= thrs[nd] else rights[nd])
-                     if feats_[nd] >= 0 else nd
-                     for nd, x in zip(nodes, X)]
-        for i, node in enumerate(nodes):
-            totals[i] += lr * thrs[node]
+        stack = [(0, list(range(m)))]
+        while stack:
+            node, idxs = stack.pop()
+            f = feats_[node]
+            if f < 0:
+                v = lr * thrs[node]
+                for i in idxs:
+                    totals[i] += v
+            else:
+                col = Xc[f]
+                thr = thrs[node]
+                left = [i for i in idxs if col[i] <= thr]
+                right = [i for i in idxs if col[i] > thr]
+                if right:
+                    stack.append((rights[node], right))
+                if left:
+                    stack.append((node + 1, left))
     return totals
 
 
 def breakout_probs(games):
     elig, rows, wk = snapshot_rows(games)
-    raws = [gbm_raw_all(model, rows) for model in GBMS]
+    Xc = list(zip(*rows)) if rows else []
+    raws = [gbm_raw_all(model, Xc, len(rows)) for model in GBMS]
     probs = []
     for gi, g in enumerate(elig):
         need = max(100000.0 - float(g.get("visits") or 0), 1.0)
@@ -511,7 +523,7 @@ def t_distribution(probs, post, tmax=30):
     return [v / tot for v in td] if tot > 0 else dist
 
 
-def choose_list(ids, probs, post, n_pairs=800, seed=20261206):
+def choose_list(ids, probs, post, n_pairs=600, seed=20261206):
     # Stratified-T + antithetic-Gumbel Monte Carlo: sims are allocated
     # across breakout counts T by their exact T-distribution weights, and
     # Gumbel keys come in antithetic pairs (u, 1-u). This removes the
