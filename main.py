@@ -104,20 +104,47 @@ def mean(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
 
+# Precomputed OLS weights per window length (n <= 64 covers every series):
+# _SLOPE_W[n][i] = i - (n-1)/2, _SLOPE_DEN[n] = sum of squares. Values are
+# computed with the same expressions the inline version used, so results
+# are float-identical.
+_SLOPE_W = {}
+_SLOPE_DEN = {}
+for _n in range(2, 65):
+    _mx = (_n - 1) / 2.0
+    _SLOPE_W[_n] = [i - _mx for i in range(_n)]
+    _SLOPE_DEN[_n] = sum((i - _mx) ** 2 for i in range(_n))
+
+
+def slope_fit_ys(ys):
+    n = len(ys)
+    if n < 2:
+        return 0.0, ys[0] if ys else 0.0
+    my = sum(ys) / n
+    w = _SLOPE_W.get(n)
+    if w is None:
+        mx = (n - 1) / 2.0
+        w = [i - mx for i in range(n)]
+        den = sum((i - mx) ** 2 for i in range(n))
+    else:
+        den = _SLOPE_DEN[n]
+    sl = sum(wi * (y - my) for wi, y in zip(w, ys)) / den if den else 0.0
+    return sl, my + sl * ((n - 1) - (n - 1) / 2.0)
+
+
 def slope_fit(vals):
     n = len(vals)
     if n < 2:
         return 0.0, math.log(vals[0] + 1.0) if vals else 0.0
-    ys = [math.log(v + 1.0) for v in vals]
-    mx = (n - 1) / 2.0
-    my = sum(ys) / n
-    den = sum((i - mx) ** 2 for i in range(n))
-    sl = sum((i - mx) * (ys[i] - my) for i in range(n)) / den if den else 0.0
-    return sl, my + sl * ((n - 1) - mx)
+    return slope_fit_ys([math.log(v + 1.0) for v in vals])
 
 
 def slope(vals):
     return slope_fit(vals)[0]
+
+
+def slope_ys(ys):
+    return slope_fit_ys(ys)[0]
 
 
 def proj(level, g, half_life, days=30):
@@ -133,6 +160,25 @@ def proj(level, g, half_life, days=30):
         total += exp(cum if cum < 12.0 else 12.0)
         dpow *= decay
     return level * total
+
+
+def proj_multi(level, specs, days=30):
+    # Same per-spec accumulation order as proj(), computed in one pass.
+    if level <= 0:
+        return [0.0] * len(specs)
+    exp = math.exp
+    gs = [g for g, _ in specs]
+    decays = [0.5 ** (1.0 / hl) if hl < 900 else 1.0 for _, hl in specs]
+    totals = [0.0] * len(specs)
+    cums = [0.0] * len(specs)
+    dpows = [1.0] * len(specs)
+    for _ in range(days):
+        for k in range(len(specs)):
+            c = cums[k] + gs[k] * dpows[k]
+            cums[k] = c
+            totals[k] += exp(c if c < 12.0 else 12.0)
+            dpows[k] *= decays[k]
+    return [level * t for t in totals]
 
 
 def g_required(level, need_total, days=30):
@@ -204,6 +250,7 @@ def week_features(games):
 def game_features(g, wk):
     a = active_series(g)
     aw = winsorize(a)
+    ys_w = [math.log(v + 1.0) for v in aw]
     n = len(a)
     visits = float(g.get("visits") or 0)
     favs = float(g.get("favorites") or 0)
@@ -226,21 +273,20 @@ def game_features(g, wk):
     def lr(x):
         return math.log(max(x, 0.0) / need_daily + 0.005)
 
-    sl_w, fit_end = slope_fit(aw)
+    sl_w, fit_end = slope_fit_ys(ys_w)
     if n >= 4:
-        ys = [math.log(v + 1.0) for v in aw]
         mx_ = (n - 1) / 2.0
-        my_ = sum(ys) / n
-        resid = [ys[i] - (my_ + sl_w * (i - mx_)) for i in range(n)]
+        my_ = sum(ys_w) / n
+        resid = [ys_w[i] - (my_ + sl_w * (i - mx_)) for i in range(n)]
         rs = math.sqrt(sum(r * r for r in resid) / max(n - 2, 1))
-        sxx = sum((i - mx_) ** 2 for i in range(n))
+        sxx = _SLOPE_DEN[n]
         t_stat = sl_w / (rs / math.sqrt(sxx)) if rs > 1e-9 else 0.0
     else:
         t_stat = 0.0
     slope_t = math.copysign(math.log1p(abs(t_stat)), t_stat)
     sl_evidence = sl_w * (t_stat * t_stat) / (t_stat * t_stat + 16.0)
-    sl_recent = slope(aw[-7:]) if n >= 3 else sl_w
-    sl_early = slope(aw[:-7]) if n > 8 else sl_w
+    sl_recent = slope_ys(ys_w[-7:]) if n >= 3 else sl_w
+    sl_early = slope_ys(ys_w[:-7]) if n > 8 else sl_w
     accel = sl_recent - sl_early
     if n >= 4:
         endpoint_g = math.log((med3 + 1.0) / (mean(aw[:3]) + 1.0)) / max(n - 3, 1)
@@ -259,7 +305,7 @@ def game_features(g, wk):
     else:
         frac_up7 = 0.5
     if n >= 3:
-        diffs = [math.log(aw[i] + 1.0) - math.log(aw[i - 1] + 1.0) for i in range(1, n)]
+        diffs = [ys_w[i] - ys_w[i - 1] for i in range(1, n)]
         md = mean(diffs)
         logdiff_std = math.sqrt(mean([(x - md) ** 2 for x in diffs]))
     else:
@@ -287,15 +333,18 @@ def game_features(g, wk):
     g_clip = max(-0.12, min(0.4, sl_shrunk))
     g_eff = max(-0.15, min(0.45, g_clip * (1.0 + 2.0 * drift_est_c)))
     h_wq = max(3.0, min(25.0, 3.0 + 35.0 * drift_est_c + 8.0 * qn))
-    proj_h4 = math.log(proj(level, g_clip, 4.0) / need_total + 0.005)
-    proj_h10 = math.log(proj(level, g_clip, 10.0) / need_total + 0.005)
-    proj_wq = math.log(proj(level, g_eff, h_wq) / need_total + 0.005)
     g_req = g_required(level, need_total)
     g_margin = g_clip - g_req
     g_margin_wq = g_eff - g_req
     g_margin_q = g_margin * quality
     flatness = 1.0 - min(max(sl_shrunk, 0.0) / 0.15, 1.0)
     g_ev = max(-0.15, min(0.45, sl_evidence * (1.0 + 2.0 * drift_est_c)))
+    _p4, _p10, _pwq, _pe4, _pev = proj_multi(
+        level, [(g_clip, 4.0), (g_clip, 10.0), (g_eff, h_wq),
+                (g_eff, 4.0), (g_ev, h_wq)])
+    proj_h4 = math.log(_p4 / need_total + 0.005)
+    proj_h10 = math.log(_p10 / need_total + 0.005)
+    proj_wq = math.log(_pwq / need_total + 0.005)
 
     f = [
         lr(med3), lr(min3), lr(med7), lr(base), lr(last1w),
@@ -314,8 +363,8 @@ def game_features(g, wk):
         quality * drift_est_c * 5.0,
         math.log((last1w + 1.0) / (med3 + 1.0)),
         lr(med7) * qn,
-        math.log(proj(level, g_eff, 4.0) / need_total + 0.005),
-        (slope(aw[-5:]) - slope(aw[-10:-5])) if n >= 8 else 0.0,
+        math.log(_pe4 / need_total + 0.005),
+        (slope_ys(ys_w[-5:]) - slope_ys(ys_w[-10:-5])) if n >= 8 else 0.0,
         0.0,  # launch_level_pct
         math.log((a[-1] + 1.0) / (a[0] + 1.0)) if is_new else 0.0,
         g_margin_wq * (1.0 - qn) * drift_est_c * 5.0,
@@ -323,7 +372,7 @@ def game_features(g, wk):
         qn * drift_est_c * 5.0 * flatness * max(0.0, lr(med3) + 3.0),
         slope_t,
         sl_evidence,
-        math.log(proj(level, g_ev, h_wq) / need_total + 0.005),
+        math.log(_pev / need_total + 0.005),
         g_ev - g_req,
     ]
     return f
@@ -385,15 +434,38 @@ def gbm_raw(model, x):
     return total
 
 
+def gbm_raw_all(model, X):
+    # Batched walk: every row advances one node per step. Each row's total
+    # accumulates lr * leaf in the same tree order as gbm_raw, so results
+    # are float-identical.
+    base, lr, sigma, trees = model
+    totals = [base] * len(X)
+    if not X:
+        return totals
+    m = len(X)
+    for feats_, thrs, rights in trees:
+        nodes = [0] * m
+        for _ in range(64):
+            if all(feats_[nd] < 0 for nd in nodes):
+                break
+            nodes = [(nd + 1 if x[feats_[nd]] <= thrs[nd] else rights[nd])
+                     if feats_[nd] >= 0 else nd
+                     for nd, x in zip(nodes, X)]
+        for i, node in enumerate(nodes):
+            totals[i] += lr * thrs[node]
+    return totals
+
+
 def breakout_probs(games):
     elig, rows, wk = snapshot_rows(games)
+    raws = [gbm_raw_all(model, rows) for model in GBMS]
     probs = []
-    for g, x in zip(elig, rows):
+    for gi, g in enumerate(elig):
         need = max(100000.0 - float(g.get("visits") or 0), 1.0)
         log_need = math.log(need + 10.0)
         p = 0.0
-        for model in GBMS:
-            p += phi((gbm_raw(model, x) - log_need) / model[2])
+        for mi, model in enumerate(GBMS):
+            p += phi((raws[mi][gi] - log_need) / model[2])
         p /= len(GBMS)
         probs.append(platt(PLATT, p))
     return elig, probs, wk, rows
@@ -439,58 +511,96 @@ def t_distribution(probs, post, tmax=30):
     return [v / tot for v in td] if tot > 0 else dist
 
 
-def choose_list(ids, probs, post, n_sim=2000):
+def choose_list(ids, probs, post, n_pairs=800, seed=20261206):
+    # Stratified-T + antithetic-Gumbel Monte Carlo: sims are allocated
+    # across breakout counts T by their exact T-distribution weights, and
+    # Gumbel keys come in antithetic pairs (u, 1-u). This removes the
+    # Monte Carlo noise that made the chosen list length a coin flip when
+    # two lengths' utilities differed by ~0.004. Utility for a list of
+    # length n is E[score] + E[pass fraction at the 0.2/0.4/0.6 bars].
     order = sorted(range(len(ids)), key=lambda i: (-probs[i], ids[i]))
     sids = [ids[i] for i in order]
     pr = [probs[i] for i in order]
     td = t_distribution(pr, post)
-    cum = []
-    s = 0.0
-    for v in td:
-        s += v
-        cum.append(s)
     pool = min(len(pr), 60)
+    # fold T weights above the pool into T = pool
+    w = [0.0] * (pool + 1)
+    for t, wt in enumerate(td):
+        w[min(t, pool)] += wt
     logodds = [math.log(pr[i] / max(1.0 - pr[i], 1e-9) + 1e-12) for i in range(pool)]
-    rng = random.Random(20261206)
+    n_top = min(10, pool)
+    # DEN[n][t]: score denominator for list length n when T breakouts occur
+    den = [[0.0] * (pool + 1) for _ in range(11)]
+    for n in range(1, 11):
+        for t in range(1, pool + 1):
+            den[n][t] = CUM_W[max(n, min(t, 10)) - 1]
+    # allocate antithetic pairs across T >= 1 by largest remainder
+    raw = [n_pairs * w[t] for t in range(pool + 1)]
+    pairs = [int(r) for r in raw]
+    pairs[0] = 0
+    leftover = int(round(sum(raw[1:]))) - sum(pairs[1:])
+    by_frac = sorted(range(1, pool + 1), key=lambda t: (-(raw[t] - pairs[t]), t))
+    for t in by_frac[:max(leftover, 0)]:
+        pairs[t] += 1
+    rng = random.Random(seed)
     rnd = rng.random
     log = math.log
     idxs = list(range(pool))
-    n_top = min(10, pool)
-    totals = []
-    prefixes = []  # per sim: prefix[j] = sum of hit*RANK_W over first j ranks
-    for _ in range(n_sim):
-        t = bisect.bisect_left(cum, rnd())
-        if t > pool:
-            t = pool
-        totals.append(t)
-        if t == 0:
-            prefixes.append(None)
+    sc_sum = [[0.0] * 11 for _ in range(pool + 1)]
+    pass_sum = [[0.0] * 11 for _ in range(pool + 1)]
+    for t in range(1, pool + 1):
+        if pairs[t] == 0:
             continue
-        keys = [(lo - log(-log(rnd() or 1e-12)), i) for lo, i in zip(logodds, idxs)]
-        keys.sort(reverse=True)
-        chosen = set(i for _, i in keys[:t])
-        ps = [0.0]
-        acc = 0.0
-        for j in range(n_top):
-            if j in chosen:
-                acc += RANK_W[j]
-            ps.append(acc)
-        prefixes.append(ps)
+        inv_den = [0.0] + [1.0 / den[n][t] for n in range(1, 11)]
+        sc_t = sc_sum[t]
+        ps_t = pass_sum[t]
+        for _ in range(pairs[t]):
+            us = [rnd() for _ in idxs]
+            for anti in (False, True):
+                if anti:
+                    keys = [lo - log(-log((1.0 - u) if u > 0.0 else 1.0 - 1e-12))
+                            for lo, u in zip(logodds, us)]
+                else:
+                    keys = [lo - log(-log(u or 1e-12))
+                            for lo, u in zip(logodds, us)]
+                # threshold = t-th largest key; ranks above it are chosen,
+                # ties at the threshold fill in index order
+                thr = sorted(keys, reverse=True)[t - 1]
+                need = t
+                chosen = set()
+                for j in idxs:
+                    kj = keys[j]
+                    if kj > thr:
+                        need -= 1
+                        if j < n_top:
+                            chosen.add(j)
+                if need > 0:
+                    for j in idxs:
+                        if need == 0:
+                            break
+                        if keys[j] == thr:
+                            need -= 1
+                            if j < n_top:
+                                chosen.add(j)
+                ps = [0.0] * (n_top + 1)
+                acc = 0.0
+                for j in range(n_top):
+                    if j in chosen:
+                        acc += RANK_W[j]
+                    ps[j + 1] = acc
+                for n in range(1, 11):
+                    sc = ps[min(n, n_top)] * inv_den[n]
+                    sc_t[n] += sc
+                    ps_t[n] += ((sc >= 0.2) + (sc >= 0.4) + (sc >= 0.6)) / 3.0
     best_n, best_u = 0, None
     for n in range(0, 11):
-        tot_sc = 0.0
-        tot_pass = 0.0
-        for s in range(n_sim):
-            t = totals[s]
-            if n == 0:
-                sc = 1.0 if t == 0 else 0.0
-            elif t == 0:
-                sc = 0.0
-            else:
-                sc = prefixes[s][min(n, n_top)] / CUM_W[max(n, min(t, 10)) - 1]
-            tot_sc += sc
-            tot_pass += ((sc >= 0.2) + (sc >= 0.4) + (sc >= 0.6)) / 3.0
-        u = tot_sc / n_sim + tot_pass / n_sim
+        if n == 0:
+            u = 2.0 * w[0]
+        else:
+            u = 0.0
+            for t in range(1, pool + 1):
+                if pairs[t]:
+                    u += w[t] * (sc_sum[t][n] + pass_sum[t][n]) / (2.0 * pairs[t])
         if best_u is None or u > best_u + 1e-12:
             best_u, best_n = u, n
     return sids[:best_n]
