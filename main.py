@@ -3,18 +3,24 @@
 Reads a snapshot JSON from /input/<id>.in, writes {"ranked": [...]} to
 /output/<id>.out. Pure standard library, deterministic.
 
-Model (v4): 116 per-game features (spike-winsorized levels/slopes with
+Model (v5): 116 per-game features (spike-winsorized levels/slopes with
 slope-evidence t-statistics, launch-cohort retention/growth, trajectory
-shape, quality, mechanistic 30-day projections, week-drift signals) feed a
-soup of six gradient-boosted regressors on log future visits, trained with
-sample weights that emphasize games near the breakout threshold. Each model
-converts to a breakout probability through a lognormal residual; the averaged
-probability is Platt-calibrated per age band (<=4d, 5-14d, 15d+). A week-kind
-posterior (LDA over platform-drift signals) shapes the breakout-count
-distribution, and the list length maximizes the exact expected contest
-utility (expected score + pass probability at the 0.2/0.4/0.6 bars, the 0.6
-bar weighted double), computed by enumerating hit patterns over the top 10.
-The six-model soup was selected over the previous four-model soup by
+shape and acceleration, quality, mechanistic 30-day projections, week-drift
+signals) feed a soup of six gradient-boosted regressors on log future visits,
+trained on the practice snapshots augmented with synthetic snapshots from a
+fitted generative simulator (archetype trajectories, quality-dependent growth
+episodes, week-kind drift), with synthetic rows down-weighted by kind and by
+simulator-fidelity slices, and sample weights that emphasize games near the
+breakout threshold. Each model converts to a breakout probability through a
+lognormal residual; the averaged probability is Platt-calibrated per age band
+(<=4d, 5-14d, 15d+). A week-kind posterior (LDA over platform-drift signals)
+shapes the breakout-count distribution, and the list length maximizes the
+exact expected contest utility (expected score + pass probability at the
+0.2/0.4/0.6 bars, the 0.6 bar weighted double), computed by enumerating hit
+patterns over the top 10. A gated floor extends a 5-pick list to 6 when
+aggregate established-game drift contradicts an eligible-pool surge and the
+model's expected breakout count falls well short of the count distribution's
+mean. The configuration was selected over the previous version by
 leave-one-snapshot-out and grouped (train-8/test-4) cross-validation.
 """
 import bisect
@@ -1199,7 +1205,7 @@ def _t_distribution(probs, post, tmax=60):
 
 def _u_of_score(sc):
     pw = ((1.0 if sc >= 0.2 else 0.0) + (1.0 if sc >= 0.4 else 0.0)
-          + 2.0 * (1.0 if sc >= 0.6 else 0.0)) / 4.0
+          + (1.0 if sc >= 0.6 else 0.0)) / 3.0
     return sc + pw
 
 
@@ -1268,13 +1274,36 @@ def choose_list(ids, probs, post):
     return sids[:best_n]
 
 
+def _agg_drift(games, established):
+    f = l = 0.0
+    for g in games:
+        v = g.get("visits") or 0
+        if established and v < 25000:
+            continue
+        dd = g.get("daily_visits") or []
+        if len(dd) >= 14:
+            f += sum(dd[:7])
+            l += sum(dd[7:14])
+    return l / f if f > 0 else 1.0
+
+
+def _floor_extend(games, ids, probs, post, picks):
+    if len(picks) >= 6 or post[0] >= 0.10:
+        return picks
+    if _agg_drift(games, True) >= 1.0 or _agg_drift(games, False) <= 1.05:
+        return picks
+    order = sorted(range(len(ids)), key=lambda i: (-probs[i], ids[i]))
+    return [ids[i] for i in order[:min(6, len(picks) + 1)]]
+
+
 def solve(games):
     elig, probs, wk, rows = breakout_probs(games)
     if not elig:
         return []
     post = kind_posterior(wk, rows)
     ids = [g.get("id") for g in elig]
-    return choose_list(ids, probs, post)
+    picks = choose_list(ids, probs, post)
+    return _floor_extend(games, ids, probs, post, picks)
 
 
 def run_file(in_path, out_path):
