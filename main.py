@@ -523,7 +523,7 @@ def t_distribution(probs, post, tmax=30):
     return [v / tot for v in td] if tot > 0 else dist
 
 
-def choose_list(ids, probs, post, n_pairs=600, seed=20261206):
+def choose_list(ids, probs, post, n_pairs=350, seed=20261206):
     # Stratified-T + antithetic-Gumbel Monte Carlo: sims are allocated
     # across breakout counts T by their exact T-distribution weights, and
     # Gumbel keys come in antithetic pairs (u, 1-u). This removes the
@@ -539,6 +539,9 @@ def choose_list(ids, probs, post, n_pairs=600, seed=20261206):
     w = [0.0] * (pool + 1)
     for t, wt in enumerate(td):
         w[min(t, pool)] += wt
+    if w[0] > 0.5:
+        # U(0) = 2*w[0] beats every U(n) <= 2*(1-w[0]); skip the MC
+        return []
     logodds = [math.log(pr[i] / max(1.0 - pr[i], 1e-9) + 1e-12) for i in range(pool)]
     n_top = min(10, pool)
     # DEN[n][t]: score denominator for list length n when T breakouts occur
